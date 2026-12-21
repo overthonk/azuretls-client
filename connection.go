@@ -15,7 +15,11 @@ func (s *Session) dialTLS(ctx context.Context, network, addr string) (net.Conn, 
 		return nil, errors.New("failed to dial: " + err.Error())
 	}
 
-	return s.upgradeTLS(ctx, conn, addr)
+	tlsConn, err := s.upgradeTLS(ctx, conn, addr)
+	if err != nil {
+		_ = conn.Close()
+	}
+	return tlsConn, err
 }
 
 func (s *Session) dial(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -67,7 +71,7 @@ func (s *Session) upgradeTLS(ctx context.Context, conn net.Conn, addr string) (n
 			InsecureSkipVerify: true,
 		}
 	} else {
-		if err = s.PinManager.AddHost(addr, s); err != nil {
+		if err = s.PinManager.addHost(ctx, addr, s); err != nil {
 			return nil, errors.New("failed to pin: " + err.Error())
 		}
 

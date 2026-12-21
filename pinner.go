@@ -1,6 +1,7 @@
 package azuretls
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -9,7 +10,6 @@ import (
 	"net"
 	"net/url"
 	"sync"
-	"time"
 )
 
 var DefaultPinManager *PinManager
@@ -91,7 +91,11 @@ func (p *PinHost) Verify(c *x509.Certificate) bool {
 // If a Session is provided, it will use the same TLS configuration
 // (including ClientHello spec) as the actual connection to ensure
 // the same certificate chain is obtained.
-func (p *PinHost) New(addr string, s *Session) (err error) {
+func (p *PinHost) New(addr string, s *Session) error {
+	return p.newWithContext(context.Background(), addr, s)
+}
+
+func (p *PinHost) newWithContext(ctx context.Context, addr string, s *Session) error {
 	var cs tls.ConnectionState
 
 	if s != nil {
@@ -102,16 +106,18 @@ func (p *PinHost) New(addr string, s *Session) (err error) {
 			return errors.New("failed to split addr and port: " + err.Error())
 		}
 
-		// Create a raw TCP connection first (not TLS)
-		dialer := &net.Dialer{
-			Timeout:   s.TimeOut,
-			KeepAlive: 30 * time.Second,
+		if s.TimeOut > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, s.TimeOut)
+			defer cancel()
 		}
 
-		conn, err := dialer.Dial("tcp", addr)
+		// Follow the same proxy or custom dialer as the request.
+		conn, err := s.dial(ctx, "tcp", addr)
 		if err != nil {
 			return errors.New("failed to dial for pin generation: " + err.Error())
 		}
+		defer conn.Close()
 
 		// Create TLS config
 		config := &tls.Config{
@@ -121,7 +127,6 @@ func (p *PinHost) New(addr string, s *Session) (err error) {
 
 		if s.ModifyConfig != nil {
 			if err := s.ModifyConfig(config); err != nil {
-				conn.Close()
 				return err
 			}
 		}
@@ -137,12 +142,10 @@ func (p *PinHost) New(addr string, s *Session) (err error) {
 		specs := fn()
 
 		if err = tlsConn.ApplyPreset(specs); err != nil {
-			conn.Close()
 			return errors.New("failed to apply preset for pin generation: " + err.Error())
 		}
 
-		if err = tlsConn.Handshake(); err != nil {
-			conn.Close()
+		if err = tlsConn.HandshakeContext(ctx); err != nil {
 			return errors.New("failed to handshake for pin generation: " + err.Error())
 		}
 
@@ -197,13 +200,17 @@ func (p *PinManager) Clear(host string) {
 }
 
 func (p *PinManager) AddHost(host string, s *Session) error {
+	return p.addHost(context.Background(), host, s)
+}
+
+func (p *PinManager) addHost(ctx context.Context, host string, s *Session) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, ok := p.hosts[host]; !ok {
 		ph := &PinHost{
 			m: make(map[string]bool),
 		}
-		if err := ph.New(host, s); err != nil {
+		if err := ph.newWithContext(ctx, host, s); err != nil {
 			return err
 		}
 		p.hosts[host] = ph
