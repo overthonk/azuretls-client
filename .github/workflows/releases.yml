@@ -131,8 +131,7 @@ jobs:
             goarch: amd64
             name: darwin-amd64
 
-          # Build both Darwin targets with the Xcode SDK on the Intel runner.
-          - os: macos-15-intel
+          - os: macos-15
             goos: darwin
             goarch: arm64
             name: darwin-arm64
