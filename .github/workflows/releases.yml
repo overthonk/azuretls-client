@@ -126,12 +126,12 @@ jobs:
             name: windows-386
 
           # macOS builds
-          - os: macos-latest
+          - os: macos-15-intel
             goos: darwin
             goarch: amd64
             name: darwin-amd64
 
-          - os: macos-latest
+          - os: macos-15
             goos: darwin
             goarch: arm64
             name: darwin-arm64
@@ -179,11 +179,6 @@ jobs:
               echo "CC=zig cc -target x86_64-w64-mingw32" >> $GITHUB_ENV
             }
           fi
-
-      - name: Install dependencies (macOS)
-        if: matrix.os == 'macos-latest'
-        run: |
-          xcode-select --install 2>/dev/null || true
 
       - name: Set CC for cross-compilation
         run: |
