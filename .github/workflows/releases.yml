@@ -16,15 +16,38 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version || github.ref_name }}
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
 
 jobs:
-  # First: Run tests to ensure everything works
   test:
     runs-on: ubuntu-latest
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Resolve release source
+        id: source
+        run: |
+          git check-ref-format "refs/tags/$VERSION"
+          source="$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag=$(git ls-remote --refs origin "refs/tags/$VERSION")
+            if [[ -n "$tag" ]]; then
+              git fetch --no-tags origin "refs/tags/$VERSION"
+              source=$(git rev-parse 'FETCH_HEAD^{commit}')
+              # Allow updated tests and workflows when rebuilding an existing tag.
+              git diff --exit-code "$source" HEAD -- . ':(exclude)test' ':(exclude).github/workflows'
+            fi
+          fi
+          echo "sha=$source" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -64,7 +87,6 @@ jobs:
           
           echo "✅ CFFI build test passed!"
 
-  # Second: Build all platforms (only after tests pass)
   build-cffi:
     needs: test
     strategy:
@@ -119,6 +141,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.test.outputs.source }}
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -178,22 +202,11 @@ jobs:
           fi
         shell: bash
 
-      - name: Get version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ inputs.version }}"
-          else
-            VERSION=${GITHUB_REF#refs/tags/}
-          fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-        shell: bash
-
       - name: Build CFFI library
         working-directory: cffi
         run: |
           # Clean version string (remove 'v' prefix and any invalid characters)
-          VERSION_CLEAN=$(echo "${{ steps.version.outputs.version }}" | sed 's/^v//' | sed 's/[^a-zA-Z0-9._-]/_/g')
+          VERSION_CLEAN=$(printf '%s' "${VERSION#v}" | sed 's/[^a-zA-Z0-9._-]/_/g')
           
           # Set library extension based on OS
           if [ "${{ matrix.goos }}" = "windows" ]; then
@@ -230,7 +243,7 @@ jobs:
           fi
           
           go build -buildmode=c-shared \
-          -ldflags="-s -w -X 'main.Version=${{ steps.version.outputs.version }}'" \
+          -ldflags="-s -w -X 'main.Version=$VERSION'" \
           -o "$LIB_NAME" main.go
           
           # Verify the build was successful
@@ -291,75 +304,38 @@ jobs:
             cffi/${{ env.LIB_NAME }}
             cffi/azuretls.h
 
-  # Third: Create release (only after all builds succeed)
   create-release:
-    needs: build-cffi
+    needs: [test, build-cffi]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
       - name: Download all artifacts
         uses: actions/download-artifact@v5
         with:
           path: artifacts
 
-      - name: Get version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ inputs.version }}"
-          else
-            VERSION=${GITHUB_REF#refs/tags/}
-          fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-
       - name: Prepare release assets
         run: |
-          mkdir -p release-assets
-          
-          # Find and copy all library files directly (no archives)
-          find artifacts -name "azuretls-*.so" -o -name "azuretls-*.dll" -o -name "azuretls-*.dylib" | while read file; do
-            filename=$(basename "$file")
-            echo "Preparing library: $filename"
-            cp "$file" "release-assets/$filename"
-          done
-          
-          # Copy only one azuretls.h file (they're all the same)
-          find artifacts -name "azuretls.h" | head -1 | while read file; do
-            if [ -f "$file" ]; then
-              echo "Preparing header: azuretls.h"
-              cp "$file" "release-assets/azuretls.h"
-            fi
-          done
-          
-          echo "📦 Release assets prepared:"
-          ls -la release-assets/
-          
-          # Verify we have library files
-          LIB_COUNT=$(find release-assets -name "azuretls-*.*" | grep -E "\.(so|dll|dylib)$" | wc -l)
-          echo "Total library files: $LIB_COUNT"
-          
-          if [ "$LIB_COUNT" -lt 8 ]; then
-            echo "⚠️ Warning: Expected more library files, only found $LIB_COUNT"
-          fi
+          mkdir release-assets
+          cp artifacts/*/azuretls-*.{so,dll,dylib} release-assets/
+          cp artifacts/cffi-linux-amd64/azuretls.h release-assets/
+          test "$(find release-assets -type f | wc -l)" -eq 9
 
-      - name: Create Release
-        id: create_release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.version.outputs.version }}
-          name: ${{ steps.version.outputs.version }}
-          body: ${{ inputs.changelog || 'Release' }}
-          draft: true
-          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
-          files: release-assets/*
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fail_on_unmatched_files: true
-
-      - name: Release Summary
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHANGELOG: ${{ inputs.changelog || 'Release' }}
+          SOURCE: ${{ needs.test.outputs.source }}
         run: |
-          echo "🎉 Release created successfully!"
-          echo "Tag: ${{ steps.version.outputs.version }}"
-          echo "Library files uploaded: $(find release-assets -name "azuretls-*.*" | grep -E "\.(so|dll|dylib)$" | wc -l)"
-          echo "Release URL: ${{ steps.create_release.outputs.url }}"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" release-assets/* --clobber
+          else
+            flags=(--draft)
+            if [[ "$VERSION" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$VERSION" release-assets/* \
+              "${flags[@]}" --target "$SOURCE" --title "$VERSION" --notes "$CHANGELOG"
+          fi

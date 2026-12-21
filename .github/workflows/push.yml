@@ -8,6 +8,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
     steps:
       - uses: actions/checkout@v6
 
@@ -33,10 +35,10 @@ jobs:
             SOCKS5_PROXY: ${{ secrets.SOCKS5_PROXY }}
 
       - name: Upload coverage reports to Codecov
+        if: env.CODECOV_TOKEN != ''
         uses: codecov/codecov-action@v5
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: Noooste/azuretls-client
+          token: ${{ env.CODECOV_TOKEN }}
 
   cffi-tests:
     strategy:
